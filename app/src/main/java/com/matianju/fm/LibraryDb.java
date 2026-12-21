@@ -14,7 +14,8 @@ public final class LibraryDb extends SQLiteOpenHelper {
         if (instance == null) instance = new LibraryDb(c.getApplicationContext());
         return instance;
     }
-    private LibraryDb(Context c) { super(c, DB_NAME, null, 3); }
+    private LibraryDb(Context c) { this(c, DB_NAME); }
+    LibraryDb(Context c,String databaseName) { super(c, databaseName, null, 3); }
 
     @Override public void onCreate(SQLiteDatabase db) {
         db.execSQL("CREATE TABLE roots(uri TEXT PRIMARY KEY,name TEXT NOT NULL,added INTEGER NOT NULL)");
@@ -51,13 +52,64 @@ public final class LibraryDb extends SQLiteOpenHelper {
         ArrayList<String[]> out=new ArrayList<>();
         try(Cursor c=getReadableDatabase().rawQuery("SELECT uri,name FROM roots ORDER BY added",null)){while(c.moveToNext())out.add(new String[]{c.getString(0),c.getString(1)});} return out;
     }
-    public void upsertScanRoot(String permissionUri,String documentId,String name,String path){SQLiteDatabase db=getWritableDatabase();ArrayList<String>redundant=new ArrayList<>();try(Cursor c=db.rawQuery("SELECT id,document_id FROM scan_roots WHERE permission_uri=?",new String[]{permissionUri})){while(c.moveToNext()){String existingId=c.getString(0),existingDocumentId=c.getString(1);if(!existingDocumentId.equals(documentId)&&FolderIdentity.isSameOrDescendant(documentId,existingDocumentId))redundant.add(existingId);}}for(String id:redundant)db.delete("scan_roots","id=?",new String[]{id});ContentValues v=new ContentValues();v.put("id",permissionUri+"#"+documentId);v.put("permission_uri",permissionUri);v.put("document_id",documentId);v.put("name",name);v.put("path",path);v.put("added",System.currentTimeMillis());db.insertWithOnConflict("scan_roots",null,v,SQLiteDatabase.CONFLICT_REPLACE);}
-    public List<ScanRoot> scanRoots(){migrateLegacyScanRoots();ArrayList<ScanRoot>out=new ArrayList<>();try(Cursor c=getReadableDatabase().rawQuery("SELECT id,permission_uri,document_id,name,path FROM scan_roots ORDER BY added",null)){while(c.moveToNext()){ScanRoot r=new ScanRoot();r.id=c.getString(0);r.permissionUri=c.getString(1);r.documentId=c.getString(2);r.name=c.getString(3);r.path=c.getString(4);out.add(r);}}return out;}
+    public void upsertScanRoot(String permissionUri,String documentId,String name,String path){
+        ContentValues v=new ContentValues();v.put("id",permissionUri+"#"+documentId);v.put("permission_uri",permissionUri);v.put("document_id",documentId);v.put("name",name);v.put("path",path);v.put("added",System.currentTimeMillis());
+        // Permission coverage is not an explicit library selection. Keep every confirmed entry.
+        getWritableDatabase().insertWithOnConflict("scan_roots",null,v,SQLiteDatabase.CONFLICT_REPLACE);
+    }
+    private void repairDetachedSelections(){
+        if("1".equals(setting("detached_selections_repaired_v1","0")))return;
+        SQLiteDatabase db=getWritableDatabase();db.beginTransaction();
+        try{
+            ArrayList<String[]> missing=new ArrayList<>();
+            try(Cursor c=db.rawQuery("SELECT f.id,f.root_uri,f.name,f.path FROM folders f LEFT JOIN folders p ON p.id=f.parent_id LEFT JOIN scan_roots r ON r.id=f.id WHERE p.id IS NULL AND r.id IS NULL AND f.root_uri NOT LIKE 'internal://%' AND EXISTS (SELECT 1 FROM roots WHERE uri=f.root_uri) AND NOT EXISTS (SELECT 1 FROM excluded_folders e WHERE e.id=f.id)",null)){
+                while(c.moveToNext())missing.add(new String[]{c.getString(0),c.getString(1),c.getString(2),c.getString(3)});
+            }
+            for(String[] f:missing){String prefix=f[1]+"#";if(f[0].startsWith(prefix))upsertScanRoot(f[1],f[0].substring(prefix.length()),f[2],f[3]);}
+            setSetting("detached_selections_repaired_v1","1");db.setTransactionSuccessful();
+        }finally{db.endTransaction();}
+    }
+    public List<ScanRoot> scanRoots(){migrateLegacyScanRoots();repairDetachedSelections();ArrayList<ScanRoot>out=new ArrayList<>();try(Cursor c=getReadableDatabase().rawQuery("SELECT id,permission_uri,document_id,name,path FROM scan_roots ORDER BY added",null)){while(c.moveToNext()){ScanRoot r=new ScanRoot();r.id=c.getString(0);r.permissionUri=c.getString(1);r.documentId=c.getString(2);r.name=c.getString(3);r.path=c.getString(4);out.add(r);}}return out;}
     public ScanRoot coveringScanRoot(String permissionUri,String documentId){ScanRoot best=null;for(ScanRoot root:scanRoots())if(root.permissionUri.equals(permissionUri)&&FolderIdentity.isSameOrDescendant(root.documentId,documentId)&&(best==null||root.documentId.length()>best.documentId.length()))best=root;return best;}
     private void migrateLegacyScanRoots(){if("1".equals(setting("scan_roots_migrated","0")))return;SQLiteDatabase db=getWritableDatabase();for(String[]root:roots()){if(root[0].startsWith("internal://"))continue;boolean alreadyMigrated;try(Cursor c=db.rawQuery("SELECT 1 FROM scan_roots WHERE permission_uri=? LIMIT 1",new String[]{root[0]})){alreadyMigrated=c.moveToFirst();}if(alreadyMigrated)continue;try{String documentId=DocumentsContract.getTreeDocumentId(Uri.parse(root[0]));upsertScanRoot(root[0],documentId,root[1],root[1]);}catch(Exception ignored){}}setSetting("scan_roots_migrated","1");}
     public boolean isScanRoot(String id){migrateLegacyScanRoots();try(Cursor c=getReadableDatabase().rawQuery("SELECT 1 FROM scan_roots WHERE id=?",new String[]{id})){return c.moveToFirst();}}
     /** Removes one selected scan root. Returns true when its persisted permission is no longer used. */
-    public boolean removeScanRoot(String id){migrateLegacyScanRoots();SQLiteDatabase db=getWritableDatabase();String permissionUri=null;try(Cursor c=db.rawQuery("SELECT permission_uri FROM scan_roots WHERE id=?",new String[]{id})){if(c.moveToFirst())permissionUri=c.getString(0);}if(permissionUri==null)return false;db.beginTransaction();try{Object[]a={id};db.execSQL("WITH RECURSIVE subtree(id) AS (SELECT ? UNION ALL SELECT x.id FROM folders x JOIN subtree s ON x.parent_id=s.id) DELETE FROM bookmarks WHERE track_uri IN (SELECT uri FROM tracks WHERE folder_id IN (SELECT id FROM subtree))",a);db.execSQL("WITH RECURSIVE subtree(id) AS (SELECT ? UNION ALL SELECT x.id FROM folders x JOIN subtree s ON x.parent_id=s.id) DELETE FROM tracks WHERE folder_id IN (SELECT id FROM subtree)",a);db.execSQL("WITH RECURSIVE subtree(id) AS (SELECT ? UNION ALL SELECT x.id FROM folders x JOIN subtree s ON x.parent_id=s.id) DELETE FROM folders WHERE id IN (SELECT id FROM subtree)",a);db.delete("scan_roots","id=?",new String[]{id});db.setTransactionSuccessful();}finally{db.endTransaction();}boolean unused;try(Cursor c=db.rawQuery("SELECT 1 FROM scan_roots WHERE permission_uri=? LIMIT 1",new String[]{permissionUri})){unused=!c.moveToFirst();}if(unused){db.delete("excluded_folders","root_uri=?",new String[]{permissionUri});db.delete("roots","uri=?",new String[]{permissionUri});}return unused;}
+    public boolean removeScanRoot(String id){
+        List<ScanRoot> selections=scanRoots();ScanRoot selected=null;
+        for(ScanRoot r:selections)if(r.id.equals(id))selected=r;
+        if(selected==null)return false;
+        String permissionUri=selected.permissionUri;SQLiteDatabase db=getWritableDatabase();db.beginTransaction();
+        try{
+            Set<String> removed=subtreeIds(id),protectedIds=new HashSet<>();
+            boolean coveredByParent=false;
+            for(ScanRoot r:selections){
+                if(r.id.equals(id))continue;
+                if(removed.contains(r.id))protectedIds.addAll(subtreeIds(r.id));
+                if(r.permissionUri.equals(permissionUri)&&FolderIdentity.isSameOrDescendant(r.documentId,selected.documentId))coveredByParent=true;
+            }
+            removed.removeAll(protectedIds);
+            if(coveredByParent){
+                Folder f=folder(id);
+                if(f!=null){ContentValues v=new ContentValues();v.put("id",id);v.put("root_uri",permissionUri);v.put("name",f.name);v.put("path",f.path);v.put("excluded",System.currentTimeMillis());db.insertWithOnConflict("excluded_folders",null,v,SQLiteDatabase.CONFLICT_REPLACE);}
+            }
+            for(String folderId:removed){
+                db.delete("bookmarks","track_uri IN (SELECT uri FROM tracks WHERE folder_id=?)",new String[]{folderId});
+                db.delete("tracks","folder_id=?",new String[]{folderId});
+                ContentValues detached=new ContentValues();detached.putNull("parent_id");db.update("folders",detached,"parent_id=?",new String[]{folderId});
+                db.delete("folders","id=?",new String[]{folderId});
+            }
+            db.delete("scan_roots","id=?",new String[]{id});db.setTransactionSuccessful();
+        }finally{db.endTransaction();}
+        boolean unused;
+        try(Cursor c=db.rawQuery("SELECT 1 FROM scan_roots WHERE permission_uri=? LIMIT 1",new String[]{permissionUri})){unused=!c.moveToFirst();}
+        if(unused){db.delete("excluded_folders","root_uri=?",new String[]{permissionUri});db.delete("roots","uri=?",new String[]{permissionUri});}
+        return unused;
+    }
+    private Set<String> subtreeIds(String id){
+        Set<String> ids=new HashSet<>();
+        try(Cursor c=getReadableDatabase().rawQuery("WITH RECURSIVE subtree(id) AS (SELECT ? UNION ALL SELECT x.id FROM folders x JOIN subtree s ON x.parent_id=s.id) SELECT id FROM subtree",new String[]{id})){while(c.moveToNext())ids.add(c.getString(0));}
+        return ids;
+    }
     public void removeRoot(String uri) {
         SQLiteDatabase db=getWritableDatabase(); db.beginTransaction(); try {
             db.delete("bookmarks","track_uri IN (SELECT uri FROM tracks WHERE folder_id IN (SELECT id FROM folders WHERE root_uri=?))",new String[]{uri});

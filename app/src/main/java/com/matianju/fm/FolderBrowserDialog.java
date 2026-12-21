@@ -1,6 +1,6 @@
 package com.matianju.fm;
 
-import android.app.AlertDialog;
+import android.app.Dialog;
 import android.annotation.SuppressLint;
 import android.content.Context;
 import android.database.Cursor;
@@ -11,6 +11,8 @@ import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.provider.DocumentsContract;
 import android.widget.LinearLayout;
+import android.widget.Button;
+import android.view.KeyEvent;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -32,15 +34,16 @@ public final class FolderBrowserDialog {
         void onCancelled();
     }
 
-    private static final int INK=Color.rgb(17,29,39), PAPER=Color.rgb(246,243,236), GREEN=Color.rgb(23,107,91), GREEN_DARK=Color.rgb(0,81,68), MUTED=Color.rgb(105,113,118), BLUE_SOFT=Color.rgb(237,244,255), OUTLINE=Color.rgb(221,226,223);
+    private static final int INK=Color.rgb(27,27,29), PAPER=Color.rgb(252,248,251), GREEN=Color.rgb(186,0,43), GREEN_DARK=Color.rgb(166,0,38), MUTED=Color.rgb(115,96,99), BLUE_SOFT=Color.rgb(240,237,239), OUTLINE=Color.rgb(237,230,234);
     private final Context context;
     private final Uri treeUri;
     private final Listener listener;
     private final ArrayList<Node> stack=new ArrayList<>();
     private LinearLayout rows;
     private TextView pathView, emptyView;
-    private AlertDialog dialog;
+    private Dialog dialog;
     private boolean selected;
+    private Button confirmButton,upButton;
 
     public FolderBrowserDialog(Context context,Uri treeUri,String startDocumentId,String startName,Listener listener){
         this.context=context;this.treeUri=treeUri;this.listener=listener;
@@ -48,31 +51,25 @@ public final class FolderBrowserDialog {
     }
 
     public void show(){
-        LinearLayout content=new LinearLayout(context);content.setOrientation(LinearLayout.VERTICAL);content.setPadding(dp(20),dp(14),dp(20),0);content.setBackgroundColor(PAPER);content.setMinimumHeight(context.getResources().getDisplayMetrics().heightPixels-dp(150));
-        TextView title=text("选择文件夹",24,GREEN_DARK,true);title.setGravity(Gravity.CENTER);content.addView(title,new LinearLayout.LayoutParams(-1,dp(48)));
-        TextView hint=text("点击进入目录，确认当前路径后才会开始扫描",14,MUTED,false);hint.setGravity(Gravity.CENTER);hint.setPadding(0,dp(8),0,dp(16));content.addView(hint);
-        pathView=text("",14,INK,true);pathView.setPadding(dp(14),dp(12),dp(14),dp(12));pathView.setBackground(roundStroke(BLUE_SOFT,12,OUTLINE,1));content.addView(pathView,new LinearLayout.LayoutParams(-1,-2));
-        ScrollView scroll=new ScrollView(context);rows=new LinearLayout(context);rows.setOrientation(LinearLayout.VERTICAL);rows.setPadding(0,dp(14),0,dp(8));scroll.addView(rows);content.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
-        emptyView=text("",14,MUTED,false);emptyView.setPadding(dp(8),dp(20),dp(8),dp(20));rows.addView(emptyView);
-
-        dialog=new AlertDialog.Builder(context)
-                .setView(content)
-                .setNegativeButton("取消",(d,w)->{})
-                .setNeutralButton("上一级",null)
-                .setPositiveButton("确认添加并扫描",null)
-                .create();
-        dialog.setOnShowListener(d->{
-            Window window=dialog.getWindow();if(window!=null){window.setBackgroundDrawable(new ColorDrawable(PAPER));window.setLayout(WindowManager.LayoutParams.MATCH_PARENT,WindowManager.LayoutParams.MATCH_PARENT);}
-            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v->{
-                Node current=current();selected=true;dialog.dismiss();listener.onSelected(current.id,current.name,current.path);
-            });
-            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setTextColor(Color.WHITE);dialog.getButton(AlertDialog.BUTTON_POSITIVE).setBackground(round(GREEN_DARK,24));dialog.getButton(AlertDialog.BUTTON_POSITIVE).setPadding(dp(16),0,dp(16),0);
-            dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setTextColor(GREEN_DARK);dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setTextColor(MUTED);
-            dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(v->{if(stack.size()>1){stack.remove(stack.size()-1);render();}});
-            render();
-        });
-        dialog.setOnDismissListener(d->{if(!selected)listener.onCancelled();});
-        dialog.show();
+        LinearLayout content=new LinearLayout(context);content.setOrientation(LinearLayout.VERTICAL);content.setPadding(dp(18),dp(18),dp(18),dp(18));content.setBackgroundColor(PAPER);
+        LinearLayout header=new LinearLayout(context);header.setGravity(Gravity.CENTER_VERTICAL);
+        TextView title=text("添加文件夹",25,INK,true);header.addView(title,new LinearLayout.LayoutParams(0,dp(52),1));
+        Button cancel=new Button(context);cancel.setText("取消");cancel.setTextColor(GREEN);cancel.setBackgroundColor(Color.TRANSPARENT);header.addView(cancel,new LinearLayout.LayoutParams(dp(64),dp(48)));content.addView(header);
+        TextView hint=text("逐层进入目录，确认后才递归扫描全部子文件夹。",14,MUTED,false);hint.setPadding(0,dp(8),0,dp(20));content.addView(hint);
+        pathView=text("",14,GREEN_DARK,true);pathView.setPadding(dp(16),dp(16),dp(16),dp(16));pathView.setBackground(round(BLUE_SOFT,18));content.addView(pathView,new LinearLayout.LayoutParams(-1,-2));
+        TextView section=text("目录清单",18,INK,true);section.setPadding(0,dp(22),0,dp(6));content.addView(section);
+        ScrollView scroll=new ScrollView(context);rows=new LinearLayout(context);rows.setOrientation(LinearLayout.VERTICAL);rows.setPadding(0,dp(8),0,dp(8));scroll.addView(rows);content.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
+        TextView note=text("点击文件夹只进入浏览，不会开始扫描。",12,MUTED,false);note.setPadding(0,dp(12),0,dp(16));content.addView(note);
+        LinearLayout actions=new LinearLayout(context);actions.setGravity(Gravity.CENTER_VERTICAL);
+        upButton=new Button(context);upButton.setText("上一级");upButton.setTextSize(13);upButton.setTextColor(INK);upButton.setBackground(round(BLUE_SOFT,24));upButton.setMinWidth(0);upButton.setMinimumWidth(0);actions.addView(upButton,new LinearLayout.LayoutParams(dp(90),dp(50)));
+        confirmButton=new Button(context);confirmButton.setText("确认添加并扫描");confirmButton.setTextColor(Color.WHITE);confirmButton.setTextSize(14);confirmButton.setBackground(round(GREEN,24));LinearLayout.LayoutParams cp=new LinearLayout.LayoutParams(0,dp(50),1);cp.leftMargin=dp(10);actions.addView(confirmButton,cp);content.addView(actions);
+        dialog=new Dialog(context);dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);dialog.setContentView(content);
+        cancel.setOnClickListener(v->dialog.dismiss());
+        upButton.setOnClickListener(v->{if(stack.size()>1){stack.remove(stack.size()-1);render();}});
+        confirmButton.setOnClickListener(v->{Node current=current();selected=true;dialog.dismiss();listener.onSelected(current.id,current.name,current.path);});
+        dialog.setOnKeyListener((d,key,event)->{if(key==KeyEvent.KEYCODE_BACK&&event.getAction()==KeyEvent.ACTION_UP&&stack.size()>1){stack.remove(stack.size()-1);render();return true;}return false;});
+        dialog.setOnShowListener(d->{Window window=dialog.getWindow();if(window!=null){window.setBackgroundDrawable(new ColorDrawable(PAPER));window.setLayout(WindowManager.LayoutParams.MATCH_PARENT,WindowManager.LayoutParams.MATCH_PARENT);}render();});
+        dialog.setOnDismissListener(d->{if(!selected)listener.onCancelled();});dialog.show();
     }
 
     private void render(){
@@ -88,8 +85,8 @@ public final class FolderBrowserDialog {
                 LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(-1,dp(76));p.setMargins(0,0,0,dp(8));rows.addView(row,p);
             }
         }
-        dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setEnabled(stack.size()>1);
-        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setText("确认添加“"+shortName(current.name)+"”并扫描");
+        upButton.setEnabled(stack.size()>1);upButton.setAlpha(stack.size()>1?1f:.4f);
+        confirmButton.setContentDescription("确认添加“"+current.name+"”并扫描");
     }
 
     private List<Node> queryChildren(Node parent){
